@@ -3,6 +3,7 @@
 A lightweight, native C++20/Win32 multi-monitor brightness, deep dimming, and Night Warmth utility for Windows 10 and Windows 11. Zero .NET, Electron, or external runtime dependencies.
 
 ## Features
+https://github.com/user-attachments/assets/e5b10acc-a783-48c8-895f-1c91e0f3d770
 
 - **Multi-Monitor Hardware DDC/CI + Deep Dimming:** Controls hardware monitor brightness via DDC/CI and seamlessly transitions into a 3-stage deep dim (gamma ramp + up to 88% click-through black overlay) so your screen can go far dimmer than hardware 0% at night.
 - **Rec. 709 Luminance-Matched Night Warmth:** Smoothly warms color temperature without crushing perceived brightness.
