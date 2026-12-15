@@ -13,6 +13,7 @@
 #include <shellapi.h>
 #include <physicalmonitorenumerationapi.h>
 #include <highlevelmonitorconfigurationapi.h>
+#include <lowlevelmonitorconfigurationapi.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -31,9 +32,13 @@ static const COLORREF COL_BG          = RGB(13, 17, 23);
 static const COLORREF COL_CARD        = RGB(22, 27, 36);
 static const COLORREF COL_CARD_BORDER = RGB(42, 51, 68);
 static const COLORREF COL_TRACK       = RGB(36, 44, 58);
-static const COLORREF COL_ACCENT      = RGB(56, 189, 248);  // Sky blue
+static const COLORREF COL_ACCENT      = RGB(56, 189, 248);  // Sky blue (DDC / brightening)
 static const COLORREF COL_ACCENT_DIM  = RGB(14, 116, 144);
 static const COLORREF COL_AMBER       = RGB(245, 158, 11);  // Deep dim / warmth accent
+static const COLORREF COL_DDC_BG      = RGB(16, 52, 42);
+static const COLORREF COL_DDC_FG      = RGB(52, 211, 153);  // Emerald green (HW DDC active)
+static const COLORREF COL_SW_BG       = RGB(54, 41, 20);
+static const COLORREF COL_SW_FG       = RGB(251, 191, 36);  // Amber (Software fallback)
 static const COLORREF COL_BTN         = RGB(32, 40, 54);
 static const COLORREF COL_BTN_HOVER   = RGB(45, 56, 75);
 static const COLORREF COL_BTN_PRIMARY = RGB(2, 132, 199);
@@ -47,9 +52,10 @@ static constexpr wchar_t WINDOW_CLASS_NAME[]  = L"DimShiftV1DarkWinClass";
 static constexpr wchar_t OVERLAY_CLASS_NAME[] = L"DimShiftV1DimOverlayClass";
 static constexpr wchar_t MUTEX_NAME[]         = L"Local\\DimShift_SingleInstance_v1";
 
-static constexpr UINT WM_TRAYICON      = WM_APP + 1;
-static constexpr UINT WM_SHOW_EXISTING = WM_APP + 2;
-static constexpr UINT WM_DDC_STATUS    = WM_APP + 3;
+static constexpr UINT WM_TRAYICON        = WM_APP + 1;
+static constexpr UINT WM_SHOW_EXISTING   = WM_APP + 2;
+static constexpr UINT WM_DDC_STATUS      = WM_APP + 3;
+static constexpr UINT WM_REASSERT_STATE  = WM_APP + 4;
 
 static constexpr UINT IDM_TRAY_SHOW       = 1001;
 static constexpr UINT IDM_TRAY_RESET      = 1002;
@@ -61,11 +67,15 @@ static constexpr UINT_PTR IDT_DISPLAY_CHANGE = 2001;
 static constexpr UINT_PTR IDT_POWER_RESUME   = 2002;
 static constexpr UINT_PTR IDT_KEEPALIVE      = 2003;
 
+static constexpr BYTE  VCP_CODE_LUMINANCE  = 0x10;
+static constexpr DWORD kUnknownBrightness  = 0xFFFFFFFFu;
+
 // Registry persistence keys
 static constexpr wchar_t REG_RUN_SUBKEY[]           = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static constexpr wchar_t REG_RUN_VALUE[]            = L"DimShift";
 static constexpr wchar_t REG_APP_SUBKEY[]           = L"Software\\DimShift";
 static constexpr wchar_t REG_MONITORS_SUBKEY[]      = L"Software\\DimShift\\Monitors";
+static constexpr wchar_t REG_BASELINES_SUBKEY[]     = L"Software\\DimShift\\Baselines";
 static constexpr wchar_t REG_VAL_MINIMIZE_TO_TRAY[] = L"MinimizeToTray";
 static constexpr wchar_t REG_VAL_LINK_ALL[]         = L"LinkAll";
 static constexpr wchar_t REG_VAL_WARMTH[]           = L"Warmth";
@@ -79,8 +89,10 @@ struct GammaRamp {
 struct PhysicalMonitorInfo {
     HANDLE hPhysical = nullptr;
     DWORD minB = 0;
-    DWORD curB = 50;
+    DWORD curB = 50;      // Restored baseline brightness (offset 0)
+    DWORD liveB = 50;     // Actual hardware reading when enumerated
     DWORD maxB = 100;
+    bool useLowLevelVcp = false;
     int workerSlot = -1;
 };
 
@@ -101,9 +113,9 @@ struct MonitorEntry {
     GammaRamp activeGamma{};
     bool hasActiveGamma = false;
 
-    // Click-through layered dimming overlay (bypasses Windows 50% GDI gamma cap)
+    // Click-through layered dimming overlay (Stage 3 ultra-deep dim + HDR fallback)
     HWND hwndOverlay = nullptr;
-    BYTE overlayAlpha = 0; // 0 (off) to 230 (~90% darkened)
+    BYTE overlayAlpha = 0;
 
     int offset = 0; // -100 (ultra dark) .. 0 (default) .. +100 (brighter)
 
@@ -112,10 +124,54 @@ struct MonitorEntry {
     RECT resetBtnRect{};
 };
 
-// Background throttled DDC/CI worker so slider dragging stays 60fps smooth
+static bool WriteMonitorBrightnessRaw(HANDLE hPhys, DWORD targetB, bool& useLowLevelVcp) {
+    if (!hPhys) return false;
+    if (!useLowLevelVcp) {
+        if (SetMonitorBrightness(hPhys, targetB)) {
+            return true;
+        }
+        // Fallback to low-level VCP 0x10 (Luminance) for monitors that reject high-level API
+        if (SetVCPFeature(hPhys, VCP_CODE_LUMINANCE, targetB)) {
+            useLowLevelVcp = true;
+            return true;
+        }
+        return false;
+    }
+    if (SetVCPFeature(hPhys, VCP_CODE_LUMINANCE, targetB)) {
+        return true;
+    }
+    return SetMonitorBrightness(hPhys, targetB) != FALSE;
+}
+
+static bool ReadMonitorBrightnessWithRetry(HANDLE hPhys, DWORD& minB, DWORD& curB, DWORD& maxB, bool& useLowLevelVcp) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        DWORD tMin = 0, tCur = 0, tMax = 0;
+        if (GetMonitorBrightness(hPhys, &tMin, &tCur, &tMax)) {
+            minB = tMin;
+            curB = tCur;
+            maxB = tMax;
+            useLowLevelVcp = false;
+            return true;
+        }
+        DWORD vcpCur = 0, vcpMax = 0;
+        if (GetVCPFeatureAndVCPFeatureReply(hPhys, VCP_CODE_LUMINANCE, nullptr, &vcpCur, &vcpMax) && vcpMax > 0) {
+            minB = 0;
+            curB = std::min(vcpCur, vcpMax);
+            maxB = vcpMax;
+            useLowLevelVcp = true;
+            return true;
+        }
+        if (attempt < 2) {
+            Sleep(25);
+        }
+    }
+    return false;
+}
+
+// Background throttled DDC/CI worker with retry + VCP fallback so sliders stay smooth & sticky
 class DdcWorker {
 public:
-    static constexpr auto kMinInterval = std::chrono::milliseconds(45);
+    static constexpr auto kMinInterval = std::chrono::milliseconds(65);
 
     void Start(HWND hwndNotify) {
         hwndNotify_ = hwndNotify;
@@ -147,24 +203,25 @@ public:
         }
     }
 
-    int RegisterHandle(HANDLE hPhys, DWORD initialB, size_t displayIndex1Based) {
+    int RegisterHandle(HANDLE hPhys, DWORD actualLiveB, bool useLowLevelVcp, size_t displayIndex1Based) {
         std::lock_guard<std::mutex> ilock(ioMtx_);
         std::lock_guard<std::mutex> qlock(queueMtx_);
         int slot = static_cast<int>(handles_.size());
-        handles_.push_back({ hPhys, initialB, displayIndex1Based, false });
-        pending_.push_back({ initialB, false, Clock::time_point::min() });
+        handles_.push_back({ hPhys, actualLiveB, displayIndex1Based, useLowLevelVcp, false });
+        pending_.push_back({ actualLiveB, false, false, Clock::time_point::min() });
         return slot;
     }
 
-    void Enqueue(int slot, DWORD targetB) {
+    void Enqueue(int slot, DWORD targetB, bool force = false) {
         if (slot < 0) return;
         {
             std::lock_guard<std::mutex> lock(queueMtx_);
             if (static_cast<size_t>(slot) >= pending_.size()) return;
             auto& p = pending_[static_cast<size_t>(slot)];
-            if (p.dirty && p.targetB == targetB) return;
+            if (p.dirty && p.targetB == targetB && (!force || p.force)) return;
             p.targetB = targetB;
             p.dirty = true;
+            if (force) p.force = true;
         }
         cv_.notify_one();
     }
@@ -174,14 +231,16 @@ private:
 
     struct HandleSlot {
         HANDLE hPhysical = nullptr;
-        DWORD lastSent = 0;
+        DWORD lastSent = kUnknownBrightness;
         size_t displayIndex = 0;
+        bool useLowLevelVcp = false;
         bool errorNotified = false;
     };
 
     struct PendingSlot {
         DWORD targetB = 0;
         bool dirty = false;
+        bool force = false;
         Clock::time_point nextAllowed = Clock::time_point::min();
     };
 
@@ -189,6 +248,7 @@ private:
         while (true) {
             int chosenSlot = -1;
             DWORD targetB = 0;
+            bool forceWrite = false;
             uint64_t snapGen = 0;
 
             {
@@ -212,7 +272,9 @@ private:
                     if (chosenSlot >= 0) {
                         auto& p = pending_[static_cast<size_t>(chosenSlot)];
                         targetB = p.targetB;
+                        forceWrite = p.force;
                         p.dirty = false;
+                        p.force = false;
                         p.nextAllowed = now + kMinInterval;
                         snapGen = generation_;
                         break;
@@ -233,14 +295,35 @@ private:
             }
 
             auto& h = handles_[static_cast<size_t>(chosenSlot)];
-            if (targetB == h.lastSent) continue;
+            if (!forceWrite && targetB == h.lastSent) continue;
 
-            if (SetMonitorBrightness(h.hPhysical, targetB)) {
+            bool ok = false;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                if (WriteMonitorBrightnessRaw(h.hPhysical, targetB, h.useLowLevelVcp)) {
+                    ok = true;
+                    break;
+                }
+                if (attempt < 2) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                    std::lock_guard<std::mutex> qlock(queueMtx_);
+                    if (stop_ || snapGen != generation_) break;
+                    // If a newer slider target arrived while retrying, abort stale retry
+                    if (static_cast<size_t>(chosenSlot) < pending_.size() &&
+                        pending_[static_cast<size_t>(chosenSlot)].dirty) {
+                        break;
+                    }
+                }
+            }
+
+            if (ok) {
                 h.lastSent = targetB;
                 h.errorNotified = false;
-            } else if (!h.errorNotified && hwndNotify_) {
-                h.errorNotified = true;
-                PostMessageW(hwndNotify_, WM_DDC_STATUS, static_cast<WPARAM>(h.displayIndex), 1);
+            } else {
+                h.lastSent = kUnknownBrightness;
+                if (!h.errorNotified && hwndNotify_) {
+                    h.errorNotified = true;
+                    PostMessageW(hwndNotify_, WM_DDC_STATUS, static_cast<WPARAM>(h.displayIndex), 1);
+                }
             }
         }
     }
@@ -262,7 +345,9 @@ static HINSTANCE g_hInstance = nullptr;
 static DdcWorker g_ddcWorker;
 static std::vector<MonitorEntry> g_monitors;
 static std::unordered_map<std::wstring, int> g_savedOffsets;
+static std::unordered_map<std::wstring, DWORD> g_savedBaselines;
 static HWND g_hwndMain = nullptr;
+static HWINEVENTHOOK g_fgHook = nullptr;
 static NOTIFYICONDATAW g_nid{};
 static bool g_trayActive = false;
 static UINT g_msgTaskbarCreated = 0;
@@ -277,6 +362,7 @@ static HFONT g_fontSub = nullptr;
 static HFONT g_fontBold = nullptr;
 static HFONT g_fontNormal = nullptr;
 static HFONT g_fontMono = nullptr;
+static HFONT g_fontBadge = nullptr;
 
 static bool g_linkAll = false;
 static bool g_minimizeToTray = true;
@@ -306,12 +392,18 @@ static RECT g_rcLinkBtn{};
 static RECT g_rcRefresh{};
 static RECT g_rcStartWithWin{};
 static RECT g_rcCloseMode{};
-static std::wstring g_statusText = L"Double-click any slider to reset to 0 (Default).";
+static std::wstring g_statusText = L"Double-click any slider to reset.";
 
 static float g_dpiScale = 1.0f;
 
 static int S(int px) {
     return static_cast<int>(std::lround(px * g_dpiScale));
+}
+
+static void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    if (g_hwndMain) {
+        PostMessageW(g_hwndMain, WM_REASSERT_STATE, 0, 0);
+    }
 }
 
 // DPI & Dark Title Bar Helpers
@@ -527,6 +619,7 @@ static void LoadSettings() {
     g_linkAll = false;
     g_warmth = 0;
     g_savedOffsets.clear();
+    g_savedBaselines.clear();
     g_startWithWin = IsStartWithWindowsEnabled();
 
     HKEY hKey = nullptr;
@@ -557,6 +650,25 @@ static void LoadSettings() {
         }
         RegCloseKey(hMonKey);
     }
+
+    HKEY hBaseKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_BASELINES_SUBKEY, 0, KEY_READ, &hBaseKey) == ERROR_SUCCESS) {
+        DWORD idx = 0;
+        wchar_t valName[256]{};
+        for (;;) {
+            DWORD nameLen = ARRAYSIZE(valName);
+            DWORD type = 0;
+            DWORD data = 0;
+            DWORD cbData = sizeof(data);
+            LSTATUS st = RegEnumValueW(hBaseKey, idx++, valName, &nameLen, nullptr,
+                                       &type, reinterpret_cast<LPBYTE>(&data), &cbData);
+            if (st == ERROR_NO_MORE_ITEMS) break;
+            if (st == ERROR_SUCCESS && type == REG_DWORD && cbData == sizeof(data)) {
+                g_savedBaselines[std::wstring(valName, nameLen)] = data;
+            }
+        }
+        RegCloseKey(hBaseKey);
+    }
 }
 
 static void SaveSettings() {
@@ -576,7 +688,11 @@ static void SaveSettings() {
     }
 
     for (const auto& m : g_monitors) {
-        g_savedOffsets[MakeMonitorRegKey(m.deviceName)] = std::clamp(m.offset, -100, 100);
+        std::wstring regKey = MakeMonitorRegKey(m.deviceName);
+        g_savedOffsets[regKey] = std::clamp(m.offset, -100, 100);
+        if (m.hasDdc && !m.physicals.empty()) {
+            g_savedBaselines[regKey] = m.physicals[0].curB;
+        }
     }
 
     HKEY hMonKey = nullptr;
@@ -588,6 +704,17 @@ static void SaveSettings() {
                            reinterpret_cast<const BYTE*>(&val), sizeof(val));
         }
         RegCloseKey(hMonKey);
+    }
+
+    HKEY hBaseKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_BASELINES_SUBKEY, 0, nullptr,
+                        REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hBaseKey, nullptr) == ERROR_SUCCESS) {
+        for (const auto& kv : g_savedBaselines) {
+            DWORD val = kv.second;
+            RegSetValueExW(hBaseKey, kv.first.c_str(), 0, REG_DWORD,
+                           reinterpret_cast<const BYTE*>(&val), sizeof(val));
+        }
+        RegCloseKey(hBaseKey);
     }
 }
 
@@ -606,7 +733,7 @@ static bool HasMinimizedArg() {
     return found;
 }
 
-// Driver-Safe Gamma (used for Night Warmth & >0 Brightening; Dimming uses Hardware DDC + Layered Overlay)
+// Driver-Safe GPU Gamma LUT (Night Warmth, Stage 2 LUT Dimming, & Software Brightening)
 static void MakeIdentityGamma(GammaRamp& ramp) {
     for (int i = 0; i < 256; ++i) {
         WORD v = static_cast<WORD>(i * 257);
@@ -633,17 +760,21 @@ static bool ReadCurrentGammaRamp(const MonitorEntry& mon, GammaRamp& out) {
 }
 
 static void BuildAdjustedGamma(const GammaRamp& base, double gammaExp,
-                               int warmthPct, GammaRamp& out) {
+                               double dimScale, int warmthPct, GammaRamp& out) {
     constexpr int kMaxGdiDelta = 32512;
     constexpr double kInv65535 = 1.0 / 65535.0;
 
     double baseGamma = std::clamp(gammaExp, 0.48, 3.0);
     double w = std::clamp(warmthPct, 0, 100) / 100.0;
+    // Keep headroom for warmth tint so white stays warm even at deep gamma dimming
+    double minDimFloor = 0.54 + 0.08 * w;
+    double safeDim = std::clamp(dimScale, minDimFloor, 1.0);
+
     const double chGain[3]  = { 1.0, 1.0 - 0.16 * w, 1.0 - 0.42 * w };
     const double chGamma[3] = { 1.0, 1.0 + 0.25 * w, 1.0 + 0.85 * w };
 
     auto buildChannel = [&](const WORD (&src)[256], WORD (&dst)[256], int ch) {
-        double effGain = std::max(0.52, chGain[ch]);
+        double effGain = std::max(0.505, safeDim * chGain[ch]);
         double effGamma = baseGamma * chGamma[ch];
 
         WORD prev = 0;
@@ -672,14 +803,15 @@ static void BuildAdjustedGamma(const GammaRamp& base, double gammaExp,
     buildChannel(base.blue,  out.blue,  2);
 }
 
-static bool CommitGamma(MonitorEntry& mon, size_t displayIdx1Based, double gammaExp) {
+static bool CommitGamma(MonitorEntry& mon, size_t displayIdx1Based, double gammaExp, double dimScale) {
     bool ok = false;
-    if (gammaExp == 1.0 && g_warmth == 0) {
+    bool neutral = (std::fabs(gammaExp - 1.0) < 1e-6 && std::fabs(dimScale - 1.0) < 1e-6 && g_warmth == 0);
+    if (neutral) {
         mon.hasActiveGamma = false;
         ok = ApplyGammaRamp(mon, mon.originalGamma);
     } else {
         GammaRamp adjusted{};
-        BuildAdjustedGamma(mon.originalGamma, gammaExp, g_warmth, adjusted);
+        BuildAdjustedGamma(mon.originalGamma, gammaExp, dimScale, g_warmth, adjusted);
         mon.activeGamma = adjusted;
         mon.hasActiveGamma = true;
         ok = ApplyGammaRamp(mon, adjusted);
@@ -690,7 +822,7 @@ static bool CommitGamma(MonitorEntry& mon, size_t displayIdx1Based, double gamma
             mon.gammaFailed = true;
             wchar_t buf[160]{};
             _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
-                L"Display %zu: Warmth/gamma limited by Windows (HDR active). Dimming overlay still works.",
+                L"Display %zu: Gamma limited (HDR active). Using DDC + overlay.",
                 displayIdx1Based);
             g_statusText = buf;
         }
@@ -700,28 +832,33 @@ static bool CommitGamma(MonitorEntry& mon, size_t displayIdx1Based, double gamma
     return ok;
 }
 
-static void ApplyMonitorOffset(MonitorEntry& mon, size_t displayIdx1Based, int offset, bool updateDdc = true) {
+static void ApplyMonitorOffset(MonitorEntry& mon, size_t displayIdx1Based, int offset,
+                               bool updateDdc = true, bool forceDdc = false) {
     offset = std::clamp(offset, -100, 100);
     mon.offset = offset;
 
     if (offset == 0) {
         if (updateDdc && mon.hasDdc) {
             for (const auto& p : mon.physicals) {
-                g_ddcWorker.Enqueue(p.workerSlot, p.curB);
+                g_ddcWorker.Enqueue(p.workerSlot, p.curB, forceDdc);
             }
         }
         UpdateMonitorOverlay(mon, 0);
-        CommitGamma(mon, displayIdx1Based, 1.0);
+        CommitGamma(mon, displayIdx1Based, 1.0, 1.0);
         return;
     }
 
     if (offset < 0) {
-        // Deep dimming up to 90% darker (overlay alpha up to 230 / 255)
-        // If monitor supports hardware DDC/CI dimming:
-        //   0 to -40: lowers real hardware backlight from curB down to minB
-        //  -40 to -100: keeps hardware at minB AND smoothly darkens overlay from 0 to 230 (90% dim)
-        // If monitor does not support DDC/CI (or curB == minB):
-        //   0 to -100: smoothly darkens overlay from 0 to 230 (90% dim)
+        // 3-Stage Dimming Pipeline:
+        //   With Hardware DDC:
+        //     0 to -50  : Stage 1 - Pure hardware backlight (curB -> minB), zero overlay/gamma
+        //    -50 to -75 : Stage 2 - Hardware at minB + GPU Gamma LUT dimming (1.0 -> 0.54)
+        //    -75 to -100: Stage 3 - Hardware at minB + Gamma 0.54 + Overlay (0 -> 230) (~95% below 0% HW)
+        //   Without Hardware DDC (or curB == minB):
+        //     0 to -35  : Stage 2 - GPU Gamma LUT dimming (1.0 -> 0.54), zero overlay
+        //    -35 to -100: Stage 3 - Gamma 0.54 + Overlay (0 -> 240) (~97% total dark)
+        //   HDR Fallback (if Windows blocks GPU gamma):
+        //     Overlay starts smoothly right after Stage 1 (or 0 without DDC) up to 242.
         bool anyDdcCanDim = false;
         for (const auto& p : mon.physicals) {
             if (p.maxB > p.minB && p.curB > p.minB) {
@@ -731,34 +868,60 @@ static void ApplyMonitorOffset(MonitorEntry& mon, size_t displayIdx1Based, int o
         }
 
         if (mon.hasDdc && anyDdcCanDim) {
-            if (offset >= -40) {
-                double frac = static_cast<double>(offset + 40) / 40.0; // 1.0 at 0, 0.0 at -40
+            if (offset >= -50) {
+                double frac = static_cast<double>(offset + 50) / 50.0; // 1.0 at 0, 0.0 at -50
                 if (updateDdc) {
                     for (const auto& p : mon.physicals) {
                         if (p.curB > p.minB) {
                             DWORD target = p.minB + static_cast<DWORD>(std::lround(frac * (p.curB - p.minB)));
-                            g_ddcWorker.Enqueue(p.workerSlot, target);
+                            g_ddcWorker.Enqueue(p.workerSlot, target, forceDdc);
                         }
                     }
                 }
                 UpdateMonitorOverlay(mon, 0);
+                CommitGamma(mon, displayIdx1Based, 1.0, 1.0);
             } else {
                 if (updateDdc) {
                     for (const auto& p : mon.physicals) {
-                        g_ddcWorker.Enqueue(p.workerSlot, p.minB);
+                        g_ddcWorker.Enqueue(p.workerSlot, p.minB, forceDdc);
                     }
                 }
-                double ovFrac = static_cast<double>(-offset - 40) / 60.0; // 0.0 at -40, 1.0 at -100
-                BYTE alpha = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(ovFrac * 230.0)), 0, 230));
+                double lutFrac = std::clamp(static_cast<double>(-offset - 50) / 25.0, 0.0, 1.0);
+                double dimScale = 1.0 - lutFrac * 0.46; // 1.0 down to 0.54
+                double dimGamma = 1.0 + lutFrac * 0.35; // gentle shadow curve
+                bool gammaOk = CommitGamma(mon, displayIdx1Based, dimGamma, dimScale);
+
+                BYTE alpha = 0;
+                if (gammaOk) {
+                    if (offset < -75) {
+                        double ovFrac = static_cast<double>(-offset - 75) / 25.0;
+                        alpha = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(ovFrac * 230.0)), 0, 230));
+                    }
+                } else {
+                    // HDR active: smooth overlay directly from -50 to -100
+                    double ovFrac = static_cast<double>(-offset - 50) / 50.0;
+                    alpha = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(ovFrac * 242.0)), 0, 242));
+                }
                 UpdateMonitorOverlay(mon, alpha);
             }
         } else {
-            double ovFrac = static_cast<double>(-offset) / 100.0;
-            BYTE alpha = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(ovFrac * 230.0)), 0, 230));
+            double lutFrac = std::clamp(static_cast<double>(-offset) / 35.0, 0.0, 1.0);
+            double dimScale = 1.0 - lutFrac * 0.46;
+            double dimGamma = 1.0 + lutFrac * 0.35;
+            bool gammaOk = CommitGamma(mon, displayIdx1Based, dimGamma, dimScale);
+
+            BYTE alpha = 0;
+            if (gammaOk) {
+                if (offset < -35) {
+                    double ovFrac = static_cast<double>(-offset - 35) / 65.0;
+                    alpha = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(ovFrac * 240.0)), 0, 240));
+                }
+            } else {
+                double ovFrac = static_cast<double>(-offset) / 100.0;
+                alpha = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(ovFrac * 242.0)), 0, 242));
+            }
             UpdateMonitorOverlay(mon, alpha);
         }
-
-        CommitGamma(mon, displayIdx1Based, 1.0);
     } else {
         // Brightening (0 to +100)
         UpdateMonitorOverlay(mon, 0);
@@ -776,15 +939,15 @@ static void ApplyMonitorOffset(MonitorEntry& mon, size_t displayIdx1Based, int o
                 for (const auto& p : mon.physicals) {
                     if (p.maxB > p.curB) {
                         DWORD target = p.curB + static_cast<DWORD>(std::lround(frac * (p.maxB - p.curB)));
-                        g_ddcWorker.Enqueue(p.workerSlot, target);
+                        g_ddcWorker.Enqueue(p.workerSlot, target, forceDdc);
                     }
                 }
             }
-            CommitGamma(mon, displayIdx1Based, 1.0);
+            CommitGamma(mon, displayIdx1Based, 1.0, 1.0);
         } else {
             double liftFrac = static_cast<double>(offset) / 100.0;
             double gammaExp = 1.0 - liftFrac * 0.48;
-            CommitGamma(mon, displayIdx1Based, gammaExp);
+            CommitGamma(mon, displayIdx1Based, gammaExp, 1.0);
         }
     }
 }
@@ -849,12 +1012,13 @@ static BOOL CALLBACK MonitorEnumProc(HMONITOR hMon, HDC, LPRECT, LPARAM) {
         entry.friendlyName = mi.szDevice;
     }
 
-    int width = mi.rcMonitor.right - mi.rcMonitor.left;
-    int height = mi.rcMonitor.bottom - mi.rcMonitor.top;
-    wchar_t resBuf[64]{};
-    _snwprintf_s(resBuf, ARRAYSIZE(resBuf), _TRUNCATE, L" (%dx%d)%s",
-                 width, height, entry.isPrimary ? L" \u2022 Primary" : L"");
-    entry.friendlyName += resBuf;
+    // Keep generic Windows names concise for the compact HUD
+    if (entry.friendlyName == L"Generic PnP Monitor" || entry.friendlyName == L"Generic Monitor") {
+        entry.friendlyName = L"Monitor";
+    }
+    if (entry.isPrimary) {
+        entry.friendlyName += L" \u2022 Primary";
+    }
 
     MakeIdentityGamma(entry.originalGamma);
     HDC hdc = CreateDCW(L"DISPLAY", mi.szDevice, nullptr, nullptr);
@@ -872,14 +1036,17 @@ static BOOL CALLBACK MonitorEnumProc(HMONITOR hMon, HDC, LPRECT, LPARAM) {
         if (GetPhysicalMonitorsFromHMONITOR(hMon, numPhys, phys.data())) {
             for (DWORD i = 0; i < numPhys; ++i) {
                 DWORD minB = 0, curB = 0, maxB = 0;
-                if (GetMonitorBrightness(phys[i].hPhysicalMonitor, &minB, &curB, &maxB)) {
+                bool useVcp = false;
+                if (ReadMonitorBrightnessWithRetry(phys[i].hPhysicalMonitor, minB, curB, maxB, useVcp)) {
                     if (maxB > minB) {
                         PhysicalMonitorInfo pm{};
                         pm.hPhysical = phys[i].hPhysicalMonitor;
                         pm.minB = minB;
                         pm.maxB = maxB;
-                        pm.curB = std::clamp(curB, minB, maxB);
-                        pm.workerSlot = g_ddcWorker.RegisterHandle(pm.hPhysical, pm.curB, displayIdx1Based);
+                        pm.liveB = std::clamp(curB, minB, maxB);
+                        pm.curB = pm.liveB;
+                        pm.useLowLevelVcp = useVcp;
+                        pm.workerSlot = g_ddcWorker.RegisterHandle(pm.hPhysical, pm.liveB, useVcp, displayIdx1Based);
                         entry.physicals.push_back(pm);
                         entry.hasDdc = true;
                     } else {
@@ -899,66 +1066,71 @@ static BOOL CALLBACK MonitorEnumProc(HMONITOR hMon, HDC, LPRECT, LPARAM) {
 
 static void LayoutAndResizeWindow(HWND hwnd, bool centerWindow,
                                   const POINT* posOverride = nullptr, UINT dpiOverride = 0) {
-    const int padX = S(18);
-    const int winW = S(500);
-    const int listTop = S(68);
+    const int padX = S(12);
+    const int winW = S(370);
+    const int listTop = S(38);
     const bool compact = (g_monitors.size() >= 4);
-    const int cardH = compact ? S(72) : S(84);
-    const int gap = compact ? S(8) : S(10);
+    const int cardH = compact ? S(50) : S(56);
+    const int gap = S(6);
 
     int contentY = 0;
     for (auto& m : g_monitors) {
         int rightMargin = compact ? (winW - padX - S(8)) : (winW - padX);
         m.cardRect = { padX, contentY, rightMargin, contentY + cardH };
         m.trackRect = {
-            m.cardRect.left + S(16),
-            m.cardRect.top + cardH - S(34),
-            m.cardRect.right - S(96),
-            m.cardRect.top + cardH - S(14)
+            m.cardRect.left + S(10),
+            m.cardRect.top + cardH - S(24),
+            m.cardRect.right - S(62),
+            m.cardRect.top + cardH - S(8)
         };
         m.resetBtnRect = {
-            m.cardRect.right - S(80),
-            m.cardRect.top + cardH - S(39),
-            m.cardRect.right - S(14),
-            m.cardRect.top + cardH - S(11)
+            m.cardRect.right - S(54),
+            m.cardRect.top + cardH - S(26),
+            m.cardRect.right - S(8),
+            m.cardRect.top + cardH - S(6)
         };
         contentY += cardH + gap;
     }
 
     RECT workArea{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
-    int maxListH = std::max(S(220), static_cast<int>((workArea.bottom - workArea.top) * 0.48));
-    int listH = std::min(std::max(contentY, S(64)), maxListH);
+    int maxListH = std::max(S(160), static_cast<int>((workArea.bottom - workArea.top) * 0.48));
+    int listH = std::min(std::max(contentY, S(56)), maxListH);
 
     g_rcListViewport = { 0, listTop, winW, listTop + listH };
     g_maxScrollY = std::max(0, contentY - listH);
     g_scrollY = std::clamp(g_scrollY, 0, g_maxScrollY);
 
-    int y = g_rcListViewport.bottom + S(4);
+    int y = g_rcListViewport.bottom + S(2);
 
     // Night Warmth Card
-    int warmthH = S(62);
+    int warmthH = S(46);
     g_rcWarmthCard = { padX, y, winW - padX, y + warmthH };
     g_rcWarmthTrack = {
-        g_rcWarmthCard.left + S(16),
-        g_rcWarmthCard.top + S(34),
-        g_rcWarmthCard.right - S(16),
-        g_rcWarmthCard.top + S(54)
+        g_rcWarmthCard.left + S(10),
+        g_rcWarmthCard.top + S(24),
+        g_rcWarmthCard.right - S(10),
+        g_rcWarmthCard.top + S(40)
     };
-    y += warmthH + S(10);
+    y += warmthH + S(6);
 
     // Action Buttons Row
-    int btnH = S(36);
-    g_rcResetAll = { padX, y, padX + S(214), y + btnH };
-    g_rcLinkBtn  = { padX + S(224), y, padX + S(348), y + btnH };
-    g_rcRefresh  = { padX + S(358), y, winW - padX, y + btnH };
-    y += btnH + S(10);
+    int btnH = S(26);
+    int innerW = winW - padX * 2;
+    int colGap = S(6);
+    int resetW = (innerW - colGap * 2) * 42 / 100;
+    int linkW  = (innerW - colGap * 2) * 32 / 100;
+    g_rcResetAll = { padX, y, padX + resetW, y + btnH };
+    g_rcLinkBtn  = { g_rcResetAll.right + colGap, y, g_rcResetAll.right + colGap + linkW, y + btnH };
+    g_rcRefresh  = { g_rcLinkBtn.right + colGap, y, winW - padX, y + btnH };
+    y += btnH + S(6);
 
     // Settings Row
-    int setH = S(34);
-    g_rcStartWithWin = { padX, y, padX + S(227), y + setH };
-    g_rcCloseMode    = { padX + S(237), y, winW - padX, y + setH };
-    y += setH + S(32);
+    int setH = S(26);
+    int halfW = (innerW - colGap) / 2;
+    g_rcStartWithWin = { padX, y, padX + halfW, y + setH };
+    g_rcCloseMode    = { g_rcStartWithWin.right + colGap, y, winW - padX, y + setH };
+    y += setH + S(22);
 
     UINT dpi = dpiOverride ? dpiOverride : GetWindowDpiSafe(hwnd);
     RECT rc{ 0, 0, winW, y };
@@ -1017,9 +1189,11 @@ static void RefreshMonitors(HWND hwnd, bool centerWindow, bool preserveState = f
     EnumDisplayMonitors(nullptr, nullptr, MonitorEnumProc, 0);
 
     bool restoredAny = false;
+    size_t ddcCount = 0;
     if (preserveState) {
         for (size_t i = 0; i < g_monitors.size(); ++i) {
             auto& m = g_monitors[i];
+            if (m.hasDdc) ++ddcCount;
             auto it = saved.find(m.deviceName);
             if (it != saved.end()) {
                 if (it->second.hasOriginalGamma) {
@@ -1033,37 +1207,56 @@ static void RefreshMonitors(HWND hwnd, bool centerWindow, bool preserveState = f
                 }
                 m.offset = it->second.offset;
             } else {
-                auto sit = g_savedOffsets.find(MakeMonitorRegKey(m.deviceName));
+                std::wstring regKey = MakeMonitorRegKey(m.deviceName);
+                auto sit = g_savedOffsets.find(regKey);
                 if (sit != g_savedOffsets.end()) {
                     m.offset = std::clamp(sit->second, -100, 100);
                 }
             }
             if (m.offset != 0 || g_warmth > 0) {
-                ApplyMonitorOffset(m, i + 1, m.offset, true);
+                ApplyMonitorOffset(m, i + 1, m.offset, true, true);
             }
         }
     } else {
         for (size_t i = 0; i < g_monitors.size(); ++i) {
             auto& m = g_monitors[i];
-            auto sit = g_savedOffsets.find(MakeMonitorRegKey(m.deviceName));
+            if (m.hasDdc) ++ddcCount;
+            std::wstring regKey = MakeMonitorRegKey(m.deviceName);
+            auto sit = g_savedOffsets.find(regKey);
             if (sit != g_savedOffsets.end()) {
                 m.offset = std::clamp(sit->second, -100, 100);
             }
+            // Recover saved hardware baseline if a previous session closed abruptly while dimmed
+            if (m.hasDdc && m.offset != 0) {
+                auto bit = g_savedBaselines.find(regKey);
+                if (bit != g_savedBaselines.end()) {
+                    for (auto& p : m.physicals) {
+                        DWORD savedBase = std::clamp(bit->second, p.minB, p.maxB);
+                        if (savedBase > p.minB && p.liveB <= p.minB) {
+                            p.curB = savedBase;
+                        }
+                    }
+                }
+            }
             if (m.offset != 0 || g_warmth > 0) {
-                ApplyMonitorOffset(m, i + 1, m.offset, true);
+                ApplyMonitorOffset(m, i + 1, m.offset, true, true);
                 restoredAny = true;
             }
         }
     }
 
     wchar_t buf[180]{};
-    if (restoredAny) {
+    if (ddcCount < g_monitors.size()) {
         _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
-            L"%zu monitor(s) ready. Saved brightness & warmth restored.",
+            L"%zu/%zu HW DDC. Enable DDC/CI in monitor menu for SW displays.",
+            ddcCount, g_monitors.size());
+    } else if (restoredAny) {
+        _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
+            L"%zu display(s) on HW DDC. Saved levels restored.",
             g_monitors.size());
     } else {
         _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
-            L"%zu monitor(s) ready. Settings auto-save on change.",
+            L"%zu display(s) on HW DDC. Double-click slider to reset.",
             g_monitors.size());
     }
     g_statusText = buf;
@@ -1121,10 +1314,10 @@ static void ToggleStartWithWindows(HWND hwnd) {
     if (SetStartWithWindows(next)) {
         g_startWithWin = next;
         g_statusText = g_startWithWin
-            ? L"Start with Windows enabled (launches quietly in system tray)."
-            : L"Start with Windows disabled.";
+            ? L"Startup enabled (launches quietly in tray)."
+            : L"Startup disabled.";
     } else {
-        g_statusText = L"Could not update Windows startup registry entry.";
+        g_statusText = L"Could not update startup registry entry.";
     }
     InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -1133,14 +1326,14 @@ static void ToggleCloseMode(HWND hwnd) {
     g_minimizeToTray = !g_minimizeToTray;
     SaveSettings();
     g_statusText = g_minimizeToTray
-        ? L"Close (X) set to Tray: closing hides to the system tray."
-        : L"Close (X) set to Exit: closing exits the app completely.";
+        ? L"Close (X) hides to system tray."
+        : L"Close (X) exits DimShift completely.";
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 // Drawing Helpers
 static void DestroyFonts() {
-    HFONT* fonts[] = { &g_fontTitle, &g_fontSub, &g_fontBold, &g_fontNormal, &g_fontMono };
+    HFONT* fonts[] = { &g_fontTitle, &g_fontSub, &g_fontBold, &g_fontNormal, &g_fontMono, &g_fontBadge };
     for (HFONT* f : fonts) {
         if (*f) { DeleteObject(*f); *f = nullptr; }
     }
@@ -1148,21 +1341,24 @@ static void DestroyFonts() {
 
 static void RebuildFonts() {
     DestroyFonts();
-    g_fontTitle = CreateFontW(-S(19), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+    g_fontTitle = CreateFontW(-S(15), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_fontBold = CreateFontW(-S(13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+    g_fontBold = CreateFontW(-S(12), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_fontNormal = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+    g_fontNormal = CreateFontW(-S(11), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_fontSub = CreateFontW(-S(11), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+    g_fontSub = CreateFontW(-S(10), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_fontMono = CreateFontW(-S(12), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+    g_fontMono = CreateFontW(-S(11), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         FIXED_PITCH | FF_MODERN, L"Consolas");
+    g_fontBadge = CreateFontW(-S(9), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 }
 
 static void FillRoundRect(HDC hdc, RECT rc, int radius, COLORREF fillCol, COLORREF borderCol, int borderWidth = 1) {
@@ -1180,17 +1376,17 @@ static void FillRoundRect(HDC hdc, RECT rc, int radius, COLORREF fillCol, COLORR
 static void DrawPillToggle(HDC hdc, const RECT& rc, const wchar_t* label, bool isOn, bool hovered) {
     COLORREF bg   = hovered ? COL_BTN_HOVER : COL_CARD;
     COLORREF bord = isOn ? COL_ACCENT_DIM : COL_CARD_BORDER;
-    FillRoundRect(hdc, rc, S(9), bg, bord, 1);
+    FillRoundRect(hdc, rc, S(7), bg, bord, 1);
 
-    int pillW = S(32);
-    int pillH = S(16);
-    int pillX = rc.right - S(10) - pillW;
+    int pillW = S(26);
+    int pillH = S(14);
+    int pillX = rc.right - S(8) - pillW;
     int pillY = (rc.top + rc.bottom - pillH) / 2;
     RECT rcPill{ pillX, pillY, pillX + pillW, pillY + pillH };
     FillRoundRect(hdc, rcPill, pillH, isOn ? COL_ACCENT : COL_TRACK,
                   isOn ? COL_ACCENT : COL_CARD_BORDER, 1);
 
-    int knobD = S(12);
+    int knobD = S(10);
     int pad   = S(2);
     int knobX = isOn ? (rcPill.right - pad - knobD) : (rcPill.left + pad);
     int knobY = rcPill.top + pad;
@@ -1204,12 +1400,12 @@ static void DrawPillToggle(HDC hdc, const RECT& rc, const wchar_t* label, bool i
 
     SelectObject(hdc, g_fontNormal);
     SetTextColor(hdc, COL_TEXT);
-    RECT rcText{ rc.left + S(10), rc.top, pillX - S(6), rc.bottom };
+    RECT rcText{ rc.left + S(8), rc.top, pillX - S(4), rc.bottom };
     DrawTextW(hdc, label, -1, &rcText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 static int OffsetToX(const RECT& track, int offset) {
-    int pad = S(9);
+    int pad = S(7);
     int left = track.left + pad;
     int right = track.right - pad;
     double norm = static_cast<double>(offset + 100) / 200.0;
@@ -1217,7 +1413,7 @@ static int OffsetToX(const RECT& track, int offset) {
 }
 
 static int XToOffset(const RECT& track, int x) {
-    int pad = S(9);
+    int pad = S(7);
     int left = track.left + pad;
     int right = track.right - pad;
     if (right <= left) return 0;
@@ -1228,7 +1424,7 @@ static int XToOffset(const RECT& track, int x) {
 }
 
 static int WarmthToX(const RECT& track, int pct) {
-    int pad = S(9);
+    int pad = S(7);
     int left = track.left + pad;
     int right = track.right - pad;
     double norm = std::clamp(pct, 0, 100) / 100.0;
@@ -1236,7 +1432,7 @@ static int WarmthToX(const RECT& track, int pct) {
 }
 
 static int XToWarmth(const RECT& track, int x) {
-    int pad = S(9);
+    int pad = S(7);
     int left = track.left + pad;
     int right = track.right - pad;
     if (right <= left) return 0;
@@ -1265,15 +1461,16 @@ static void DrawScene(HWND hwnd, HDC hdcOut) {
     DeleteObject(bgBrush);
     SetBkMode(hdc, TRANSPARENT);
 
+    // Compact single-row header
     HGDIOBJ oldFont = SelectObject(hdc, g_fontTitle);
     SetTextColor(hdc, COL_TEXT);
-    RECT rcTitle{ S(18), S(14), S(320), S(42) };
+    RECT rcTitle{ S(12), S(8), S(160), S(32) };
     DrawTextW(hdc, L"DimShift", -1, &rcTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     SelectObject(hdc, g_fontSub);
     SetTextColor(hdc, COL_TEXT_MUTED);
-    RECT rcHint{ S(18), S(40), w - S(18), S(58) };
-    DrawTextW(hdc, L"Ultra Dark (-100%)   <---   0 (Default)   --->   Brighter (+100%)", -1, &rcHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT rcHint{ S(160), S(9), w - S(12), S(32) };
+    DrawTextW(hdc, L"-100%  |  0  |  +100%", -1, &rcHint, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
     int savedDC = SaveDC(hdc);
     IntersectClipRect(hdc, g_rcListViewport.left, g_rcListViewport.top,
@@ -1282,38 +1479,57 @@ static void DrawScene(HWND hwnd, HDC hdcOut) {
 
     for (size_t i = 0; i < g_monitors.size(); ++i) {
         const auto& m = g_monitors[i];
-        FillRoundRect(hdc, m.cardRect, S(12), COL_CARD, COL_CARD_BORDER, 1);
+        FillRoundRect(hdc, m.cardRect, S(9), COL_CARD, COL_CARD_BORDER, 1);
 
+        // Monitor label
         SelectObject(hdc, g_fontBold);
         SetTextColor(hdc, COL_TEXT);
         std::wstring nameText = L"Display " + std::to_wstring(i + 1) + L": " + m.friendlyName;
-        RECT rcName{ m.cardRect.left + S(14), m.cardRect.top + S(8), m.cardRect.right - S(115), m.cardRect.top + S(30) };
+        RECT rcName{ m.cardRect.left + S(10), m.cardRect.top + S(5), m.cardRect.right - S(100), m.cardRect.top + S(23) };
         DrawTextW(hdc, nameText.c_str(), -1, &rcName, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
+        // Mode badge (DDC vs SW)
+        RECT rcBadge{ m.cardRect.right - S(94), m.cardRect.top + S(7), m.cardRect.right - S(62), m.cardRect.top + S(21) };
+        FillRoundRect(hdc, rcBadge, S(4), m.hasDdc ? COL_DDC_BG : COL_SW_BG,
+                      m.hasDdc ? COL_DDC_FG : COL_SW_FG, 1);
+        SelectObject(hdc, g_fontBadge);
+        SetTextColor(hdc, m.hasDdc ? COL_DDC_FG : COL_SW_FG);
+        DrawTextW(hdc, m.hasDdc ? L"DDC" : L"SW", -1, &rcBadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        // Value readout
         SelectObject(hdc, g_fontMono);
-        COLORREF valCol = (m.offset == 0) ? COL_TEXT_MUTED : (m.offset < -40 ? COL_AMBER : COL_ACCENT);
+        bool deepRegion = m.hasDdc ? (m.offset < -50) : (m.offset < 0);
+        COLORREF valCol = (m.offset == 0) ? COL_TEXT_MUTED : (deepRegion ? COL_AMBER : COL_ACCENT);
         SetTextColor(hdc, valCol);
-        wchar_t valBuf[48]{};
+        wchar_t valBuf[32]{};
         if (m.offset == 0) {
-            _snwprintf_s(valBuf, ARRAYSIZE(valBuf), _TRUNCATE, L"0%% (Default)");
+            _snwprintf_s(valBuf, ARRAYSIZE(valBuf), _TRUNCATE, L"0%%");
         } else if (m.offset > 0) {
             _snwprintf_s(valBuf, ARRAYSIZE(valBuf), _TRUNCATE, L"+%d%%", m.offset);
         } else {
             _snwprintf_s(valBuf, ARRAYSIZE(valBuf), _TRUNCATE, L"%d%%", m.offset);
         }
-        RECT rcVal{ m.cardRect.right - S(112), m.cardRect.top + S(8), m.cardRect.right - S(14), m.cardRect.top + S(30) };
+        RECT rcVal{ m.cardRect.right - S(58), m.cardRect.top + S(5), m.cardRect.right - S(10), m.cardRect.top + S(23) };
         DrawTextW(hdc, valBuf, -1, &rcVal, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
+        // Slider track
         int midY = (m.trackRect.top + m.trackRect.bottom) / 2;
-        int trackH = S(6);
-        RECT rcTrackBar{ m.trackRect.left + S(6), midY - trackH / 2, m.trackRect.right - S(6), midY + trackH / 2 };
+        int trackH = S(5);
+        RECT rcTrackBar{ m.trackRect.left + S(4), midY - trackH / 2, m.trackRect.right - S(4), midY + trackH / 2 };
         FillRoundRect(hdc, rcTrackBar, trackH, COL_TRACK, COL_TRACK, 0);
 
+        // Center tick (0%)
         int centerX = OffsetToX(m.trackRect, 0);
-        HPEN tickPen = CreatePen(PS_SOLID, S(2), COL_CENTER_TICK);
+        HPEN tickPen = CreatePen(PS_SOLID, S(1), COL_CENTER_TICK);
         HGDIOBJ oldPen = SelectObject(hdc, tickPen);
-        MoveToEx(hdc, centerX, midY - S(8), nullptr);
-        LineTo(hdc, centerX, midY + S(9));
+        MoveToEx(hdc, centerX, midY - S(6), nullptr);
+        LineTo(hdc, centerX, midY + S(7));
+        // Subtle tick at -50% on DDC monitors marking hardware 0% -> deep dim transition
+        if (m.hasDdc) {
+            int hwZeroX = OffsetToX(m.trackRect, -50);
+            MoveToEx(hdc, hwZeroX, midY - S(4), nullptr);
+            LineTo(hdc, hwZeroX, midY + S(5));
+        }
         SelectObject(hdc, oldPen);
         DeleteObject(tickPen);
 
@@ -1325,13 +1541,13 @@ static void DrawScene(HWND hwnd, HDC hdcOut) {
                 std::max(centerX, thumbX),
                 midY + trackH / 2
             };
-            COLORREF fillCol = (m.offset < -40) ? COL_AMBER : COL_ACCENT;
+            COLORREF fillCol = deepRegion ? COL_AMBER : COL_ACCENT;
             FillRoundRect(hdc, rcFill, trackH, fillCol, fillCol, 0);
         }
 
         bool activeThumb = (static_cast<int>(i) == g_draggingIndex || static_cast<int>(i) == g_hoverSliderIndex);
-        int r = activeThumb ? S(9) : S(8);
-        COLORREF thumbCol = (m.offset < -40) ? COL_AMBER : COL_ACCENT;
+        int r = activeThumb ? S(7) : S(6);
+        COLORREF thumbCol = deepRegion ? COL_AMBER : COL_ACCENT;
         HBRUSH thumbBr = CreateSolidBrush(thumbCol);
         HPEN thumbPen = CreatePen(PS_SOLID, S(2), COL_BG);
         HGDIOBJ oldTB = SelectObject(hdc, thumbBr);
@@ -1343,8 +1559,8 @@ static void DrawScene(HWND hwnd, HDC hdcOut) {
         DeleteObject(thumbPen);
 
         bool hovR = (static_cast<int>(i) == g_hoverResetIndex);
-        FillRoundRect(hdc, m.resetBtnRect, S(8), hovR ? COL_BTN_HOVER : COL_BTN, COL_CARD_BORDER, 1);
-        SelectObject(hdc, g_fontNormal);
+        FillRoundRect(hdc, m.resetBtnRect, S(6), hovR ? COL_BTN_HOVER : COL_BTN, COL_CARD_BORDER, 1);
+        SelectObject(hdc, g_fontSub);
         SetTextColor(hdc, COL_TEXT);
         RECT rcBtn = m.resetBtnRect;
         DrawTextW(hdc, L"Reset", -1, &rcBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1355,18 +1571,18 @@ static void DrawScene(HWND hwnd, HDC hdcOut) {
     if (g_maxScrollY > 0) {
         int vpH = g_rcListViewport.bottom - g_rcListViewport.top;
         int totalH = vpH + g_maxScrollY;
-        int thumbH = std::max(S(28), (vpH * vpH) / totalH);
+        int thumbH = std::max(S(24), (vpH * vpH) / totalH);
         int thumbY = g_rcListViewport.top + (g_scrollY * (vpH - thumbH)) / g_maxScrollY;
-        RECT rcBar{ w - S(11), thumbY, w - S(5), thumbY + thumbH };
-        FillRoundRect(hdc, rcBar, S(4), COL_CENTER_TICK, COL_CENTER_TICK, 0);
+        RECT rcBar{ w - S(9), thumbY, w - S(4), thumbY + thumbH };
+        FillRoundRect(hdc, rcBar, S(3), COL_CENTER_TICK, COL_CENTER_TICK, 0);
     }
 
     // Night Warmth Card
-    FillRoundRect(hdc, g_rcWarmthCard, S(12), COL_CARD, COL_CARD_BORDER, 1);
+    FillRoundRect(hdc, g_rcWarmthCard, S(9), COL_CARD, COL_CARD_BORDER, 1);
     SelectObject(hdc, g_fontBold);
     SetTextColor(hdc, COL_TEXT);
-    RECT rcWarmLbl{ g_rcWarmthCard.left + S(14), g_rcWarmthCard.top + S(8), g_rcWarmthCard.right - S(90), g_rcWarmthCard.top + S(28) };
-    DrawTextW(hdc, L"Night Warmth (Blue-Light Filter)", -1, &rcWarmLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT rcWarmLbl{ g_rcWarmthCard.left + S(10), g_rcWarmthCard.top + S(5), g_rcWarmthCard.right - S(70), g_rcWarmthCard.top + S(22) };
+    DrawTextW(hdc, L"Night Warmth", -1, &rcWarmLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     SelectObject(hdc, g_fontMono);
     SetTextColor(hdc, g_warmth > 0 ? COL_AMBER : COL_TEXT_MUTED);
@@ -1376,20 +1592,20 @@ static void DrawScene(HWND hwnd, HDC hdcOut) {
     } else {
         _snwprintf_s(warmBuf, ARRAYSIZE(warmBuf), _TRUNCATE, L"%d%%", g_warmth);
     }
-    RECT rcWarmVal{ g_rcWarmthCard.right - S(86), g_rcWarmthCard.top + S(8), g_rcWarmthCard.right - S(14), g_rcWarmthCard.top + S(28) };
+    RECT rcWarmVal{ g_rcWarmthCard.right - S(64), g_rcWarmthCard.top + S(5), g_rcWarmthCard.right - S(10), g_rcWarmthCard.top + S(22) };
     DrawTextW(hdc, warmBuf, -1, &rcWarmVal, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
     int wMidY = (g_rcWarmthTrack.top + g_rcWarmthTrack.bottom) / 2;
-    int wTrackH = S(6);
-    RECT rcWTrack{ g_rcWarmthTrack.left + S(6), wMidY - wTrackH / 2, g_rcWarmthTrack.right - S(6), wMidY + wTrackH / 2 };
+    int wTrackH = S(5);
+    RECT rcWTrack{ g_rcWarmthTrack.left + S(4), wMidY - wTrackH / 2, g_rcWarmthTrack.right - S(4), wMidY + wTrackH / 2 };
     FillRoundRect(hdc, rcWTrack, wTrackH, COL_TRACK, COL_TRACK, 0);
 
     int wThumbX = WarmthToX(g_rcWarmthTrack, g_warmth);
     if (g_warmth > 0) {
-        RECT rcWFill{ g_rcWarmthTrack.left + S(6), wMidY - wTrackH / 2, wThumbX, wMidY + wTrackH / 2 };
+        RECT rcWFill{ g_rcWarmthTrack.left + S(4), wMidY - wTrackH / 2, wThumbX, wMidY + wTrackH / 2 };
         FillRoundRect(hdc, rcWFill, wTrackH, COL_AMBER, COL_AMBER, 0);
     }
-    int wr = (g_draggingWarmth || g_hoverWarmth) ? S(9) : S(8);
+    int wr = (g_draggingWarmth || g_hoverWarmth) ? S(7) : S(6);
     HBRUSH wBr = CreateSolidBrush(g_warmth > 0 ? COL_AMBER : COL_CENTER_TICK);
     HPEN wPen = CreatePen(PS_SOLID, S(2), COL_BG);
     HGDIOBJ oldWB = SelectObject(hdc, wBr);
@@ -1401,35 +1617,35 @@ static void DrawScene(HWND hwnd, HDC hdcOut) {
     DeleteObject(wPen);
 
     // Action Buttons
-    FillRoundRect(hdc, g_rcResetAll, S(9), g_hoverResetAll ? COL_BTN_PRI_HOV : COL_BTN_PRIMARY, COL_BTN_PRI_HOV, 0);
+    FillRoundRect(hdc, g_rcResetAll, S(7), g_hoverResetAll ? COL_BTN_PRI_HOV : COL_BTN_PRIMARY, COL_BTN_PRI_HOV, 0);
     SelectObject(hdc, g_fontBold);
     SetTextColor(hdc, RGB(255, 255, 255));
     RECT rcRA = g_rcResetAll;
-    DrawTextW(hdc, L"Reset All to Default", -1, &rcRA, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, L"Reset All", -1, &rcRA, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     COLORREF linkFill = g_linkAll ? COL_ACCENT_DIM : (g_hoverLink ? COL_BTN_HOVER : COL_BTN);
     COLORREF linkBord = g_linkAll ? COL_ACCENT : COL_CARD_BORDER;
-    FillRoundRect(hdc, g_rcLinkBtn, S(9), linkFill, linkBord, 1);
+    FillRoundRect(hdc, g_rcLinkBtn, S(7), linkFill, linkBord, 1);
     SelectObject(hdc, g_fontNormal);
     SetTextColor(hdc, COL_TEXT);
     RECT rcLB = g_rcLinkBtn;
-    DrawTextW(hdc, g_linkAll ? L"Link All: ON" : L"Link All: OFF", -1, &rcLB, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, g_linkAll ? L"Link: ON" : L"Link: OFF", -1, &rcLB, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    FillRoundRect(hdc, g_rcRefresh, S(9), g_hoverRefresh ? COL_BTN_HOVER : COL_BTN, COL_CARD_BORDER, 1);
+    FillRoundRect(hdc, g_rcRefresh, S(7), g_hoverRefresh ? COL_BTN_HOVER : COL_BTN, COL_CARD_BORDER, 1);
     SelectObject(hdc, g_fontNormal);
     SetTextColor(hdc, COL_TEXT);
     RECT rcRF = g_rcRefresh;
     DrawTextW(hdc, L"Refresh", -1, &rcRF, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     // Settings Row
-    DrawPillToggle(hdc, g_rcStartWithWin, L"Start with Windows", g_startWithWin, g_hoverStartWithWin);
-    DrawPillToggle(hdc, g_rcCloseMode, g_minimizeToTray ? L"Close (X): Tray" : L"Close (X): Exit",
+    DrawPillToggle(hdc, g_rcStartWithWin, L"Startup", g_startWithWin, g_hoverStartWithWin);
+    DrawPillToggle(hdc, g_rcCloseMode, g_minimizeToTray ? L"Close: Tray" : L"Close: Exit",
                    g_minimizeToTray, g_hoverCloseMode);
 
     // Status bar
     SelectObject(hdc, g_fontSub);
     SetTextColor(hdc, COL_TEXT_MUTED);
-    RECT rcStatus{ S(18), h - S(24), w - S(18), h - S(6) };
+    RECT rcStatus{ S(12), h - S(18), w - S(12), h - S(3) };
     DrawTextW(hdc, g_statusText.c_str(), -1, &rcStatus, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
@@ -1443,10 +1659,10 @@ static void SetSliderValue(int idx, int newOffset) {
     if (idx < 0 || idx >= static_cast<int>(g_monitors.size())) return;
     if (g_linkAll) {
         for (size_t i = 0; i < g_monitors.size(); ++i) {
-            ApplyMonitorOffset(g_monitors[i], i + 1, newOffset, true);
+            ApplyMonitorOffset(g_monitors[i], i + 1, newOffset, true, false);
         }
     } else {
-        ApplyMonitorOffset(g_monitors[static_cast<size_t>(idx)], static_cast<size_t>(idx) + 1, newOffset, true);
+        ApplyMonitorOffset(g_monitors[static_cast<size_t>(idx)], static_cast<size_t>(idx) + 1, newOffset, true, false);
     }
     InvalidateRect(g_hwndMain, nullptr, FALSE);
 }
@@ -1454,7 +1670,7 @@ static void SetSliderValue(int idx, int newOffset) {
 static void SetWarmthValue(int pct) {
     g_warmth = std::clamp(pct, 0, 100);
     for (size_t i = 0; i < g_monitors.size(); ++i) {
-        ApplyMonitorOffset(g_monitors[i], i + 1, g_monitors[i].offset, false);
+        ApplyMonitorOffset(g_monitors[i], i + 1, g_monitors[i].offset, false, false);
     }
     InvalidateRect(g_hwndMain, nullptr, FALSE);
 }
@@ -1462,10 +1678,10 @@ static void SetWarmthValue(int pct) {
 static void ResetAllMonitors() {
     g_warmth = 0;
     for (size_t i = 0; i < g_monitors.size(); ++i) {
-        ApplyMonitorOffset(g_monitors[i], i + 1, 0, true);
+        ApplyMonitorOffset(g_monitors[i], i + 1, 0, true, true);
     }
     SaveSettings();
-    g_statusText = L"All monitors and warmth restored to original defaults.";
+    g_statusText = L"All monitors and warmth restored to defaults.";
     InvalidateRect(g_hwndMain, nullptr, FALSE);
 }
 
@@ -1493,7 +1709,7 @@ static bool HitTestInteractive(POINT pt) {
         return true;
     }
     RECT hitWarmth = g_rcWarmthTrack;
-    InflateRect(&hitWarmth, S(6), S(8));
+    InflateRect(&hitWarmth, S(6), S(7));
     if (PtInRect(&hitWarmth, pt)) return true;
 
     if (PtInRect(&g_rcListViewport, pt)) {
@@ -1501,11 +1717,26 @@ static bool HitTestInteractive(POINT pt) {
         for (const auto& m : g_monitors) {
             if (PtInRect(&m.resetBtnRect, listPt)) return true;
             RECT hitTrack = m.trackRect;
-            InflateRect(&hitTrack, S(6), S(8));
+            InflateRect(&hitTrack, S(6), S(7));
             if (PtInRect(&hitTrack, listPt)) return true;
         }
     }
     return false;
+}
+
+static void RestoreHardwareOnShutdown() {
+    for (auto& m : g_monitors) {
+        if (m.hasActiveGamma) {
+            ApplyGammaRamp(m, m.originalGamma);
+        }
+        if (m.hasDdc && m.offset != 0) {
+            for (auto& p : m.physicals) {
+                if (p.hPhysical) {
+                    WriteMonitorBrightnessRaw(p.hPhysical, p.curB, p.useLowLevelVcp);
+                }
+            }
+        }
+    }
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1529,7 +1760,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
             g_ddcWorker.Start(hwnd);
             RefreshMonitors(hwnd, true, false);
-            SetTimer(hwnd, IDT_KEEPALIVE, 1500, nullptr);
+            SetTimer(hwnd, IDT_KEEPALIVE, 750, nullptr);
+            g_fgHook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                nullptr, ForegroundEventProc, 0, 0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+            );
             return 0;
         }
 
@@ -1578,6 +1814,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return TRUE;
         }
 
+        case WM_REASSERT_STATE: {
+            EnforceActiveDisplayState();
+            return 0;
+        }
+
         case WM_TIMER: {
             if (wParam == IDT_KEEPALIVE) {
                 EnforceActiveDisplayState();
@@ -1586,7 +1827,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (wParam == IDT_DISPLAY_CHANGE) {
                 KillTimer(hwnd, IDT_DISPLAY_CHANGE);
                 RefreshMonitors(hwnd, false, true);
-                g_statusText = L"Display change detected. Active offsets preserved.";
+                g_statusText = L"Display change detected. Levels re-applied.";
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -1603,7 +1844,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_DDC_STATUS: {
             wchar_t buf[160]{};
             _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
-                L"Display %zu: DDC/CI write failed (click Refresh if display reconnected).",
+                L"Display %zu: DDC write failed (click Refresh or check monitor OSD).",
                 static_cast<size_t>(wParam));
             g_statusText = buf;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1653,7 +1894,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_LBUTTONDBLCLK: {
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             RECT hitWarmth = g_rcWarmthTrack;
-            InflateRect(&hitWarmth, S(6), S(8));
+            InflateRect(&hitWarmth, S(6), S(7));
             if (PtInRect(&hitWarmth, pt)) {
                 SetWarmthValue(0);
                 SaveSettings();
@@ -1664,9 +1905,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 POINT listPt{ pt.x, pt.y - g_rcListViewport.top + g_scrollY };
                 for (size_t i = 0; i < g_monitors.size(); ++i) {
                     RECT hitTrack = g_monitors[i].trackRect;
-                    InflateRect(&hitTrack, S(6), S(8));
+                    InflateRect(&hitTrack, S(6), S(7));
                     if (PtInRect(&hitTrack, listPt)) {
-                        ApplyMonitorOffset(g_monitors[i], i + 1, 0, true);
+                        ApplyMonitorOffset(g_monitors[i], i + 1, 0, true, true);
                         SaveSettings();
                         wchar_t buf[96]{};
                         _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE, L"Display %zu reset to default.", i + 1);
@@ -1690,8 +1931,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_linkAll = !g_linkAll;
                 SaveSettings();
                 g_statusText = g_linkAll
-                    ? L"Link All ON: dragging any slider adjusts all displays."
-                    : L"Link All OFF: adjust each display independently.";
+                    ? L"Link ON: dragging any slider moves all displays."
+                    : L"Link OFF: adjust each display independently.";
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -1709,7 +1950,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
 
             RECT hitWarmth = g_rcWarmthTrack;
-            InflateRect(&hitWarmth, S(6), S(8));
+            InflateRect(&hitWarmth, S(6), S(7));
             if (PtInRect(&hitWarmth, pt)) {
                 g_draggingWarmth = true;
                 SetCapture(hwnd);
@@ -1721,7 +1962,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 POINT listPt{ pt.x, pt.y - g_rcListViewport.top + g_scrollY };
                 for (size_t i = 0; i < g_monitors.size(); ++i) {
                     if (PtInRect(&g_monitors[i].resetBtnRect, listPt)) {
-                        ApplyMonitorOffset(g_monitors[i], i + 1, 0, true);
+                        ApplyMonitorOffset(g_monitors[i], i + 1, 0, true, true);
                         SaveSettings();
                         wchar_t buf[96]{};
                         _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE, L"Display %zu reset to default.", i + 1);
@@ -1730,7 +1971,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         return 0;
                     }
                     RECT hitTrack = g_monitors[i].trackRect;
-                    InflateRect(&hitTrack, S(6), S(8));
+                    InflateRect(&hitTrack, S(6), S(7));
                     if (PtInRect(&hitTrack, listPt)) {
                         g_draggingIndex = static_cast<int>(i);
                         SetCapture(hwnd);
@@ -1780,7 +2021,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_hoverSliderIndex = -1;
             g_hoverResetIndex = -1;
             RECT hitWarmth = g_rcWarmthTrack;
-            InflateRect(&hitWarmth, S(6), S(8));
+            InflateRect(&hitWarmth, S(6), S(7));
             g_hoverWarmth = PtInRect(&hitWarmth, pt) != FALSE;
             g_hoverResetAll = PtInRect(&g_rcResetAll, pt) != FALSE;
             g_hoverRefresh = PtInRect(&g_rcRefresh, pt) != FALSE;
@@ -1792,7 +2033,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 POINT listPt{ pt.x, pt.y - g_rcListViewport.top + g_scrollY };
                 for (size_t i = 0; i < g_monitors.size(); ++i) {
                     RECT hitTrack = g_monitors[i].trackRect;
-                    InflateRect(&hitTrack, S(6), S(8));
+                    InflateRect(&hitTrack, S(6), S(7));
                     if (PtInRect(&hitTrack, listPt)) g_hoverSliderIndex = static_cast<int>(i);
                     if (PtInRect(&g_monitors[i].resetBtnRect, listPt)) g_hoverResetIndex = static_cast<int>(i);
                 }
@@ -1815,9 +2056,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_LBUTTONUP: {
             if (g_draggingIndex >= 0 || g_draggingWarmth) {
+                int releasedIdx = g_draggingIndex;
                 g_draggingIndex = -1;
                 g_draggingWarmth = false;
                 if (GetCapture() == hwnd) ReleaseCapture();
+                // Force-commit final DDC brightness on slider release so it always sticks
+                if (releasedIdx >= 0 && releasedIdx < static_cast<int>(g_monitors.size())) {
+                    if (g_linkAll) {
+                        for (size_t i = 0; i < g_monitors.size(); ++i) {
+                            ApplyMonitorOffset(g_monitors[i], i + 1, g_monitors[i].offset, true, true);
+                        }
+                    } else {
+                        ApplyMonitorOffset(g_monitors[static_cast<size_t>(releasedIdx)],
+                                           static_cast<size_t>(releasedIdx) + 1,
+                                           g_monitors[static_cast<size_t>(releasedIdx)].offset, true, true);
+                    }
+                }
                 SaveSettings();
                 POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
                 RECT client{};
@@ -1855,7 +2109,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 POINT listPt{ pt.x, pt.y - g_rcListViewport.top + g_scrollY };
                 for (size_t i = 0; i < g_monitors.size(); ++i) {
                     RECT hitTrack = g_monitors[i].trackRect;
-                    InflateRect(&hitTrack, S(6), S(10));
+                    InflateRect(&hitTrack, S(6), S(8));
                     if (PtInRect(&hitTrack, listPt)) {
                         SetSliderValue(static_cast<int>(i), g_monitors[i].offset + step);
                         SaveSettings();
@@ -1863,7 +2117,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     }
                 }
                 if (g_maxScrollY > 0) {
-                    g_scrollY = std::clamp(g_scrollY - (delta > 0 ? S(36) : -S(36)), 0, g_maxScrollY);
+                    g_scrollY = std::clamp(g_scrollY - (delta > 0 ? S(30) : -S(30)), 0, g_maxScrollY);
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
@@ -1874,38 +2128,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_ENDSESSION: {
             if (wParam) {
                 SaveSettings();
-                for (const auto& m : g_monitors) {
-                    if (m.hasActiveGamma) {
-                        ApplyGammaRamp(m, m.originalGamma);
-                    }
-                    if (m.hasDdc && m.offset != 0) {
-                        for (const auto& p : m.physicals) {
-                            if (p.hPhysical) SetMonitorBrightness(p.hPhysical, p.curB);
-                        }
-                    }
-                }
+                RestoreHardwareOnShutdown();
             }
             return 0;
         }
 
         case WM_DESTROY: {
             SaveSettings();
+            if (g_fgHook) {
+                UnhookWinEvent(g_fgHook);
+                g_fgHook = nullptr;
+            }
             KillTimer(hwnd, IDT_KEEPALIVE);
             KillTimer(hwnd, IDT_DISPLAY_CHANGE);
             KillTimer(hwnd, IDT_POWER_RESUME);
             g_ddcWorker.Stop();
-            // Restore original gamma ramps & DDC baseline cleanly on full app exit
-            // so re-opening the app re-applies saved offsets cleanly without double-dimming
-            for (const auto& m : g_monitors) {
-                if (m.hasActiveGamma) {
-                    ApplyGammaRamp(m, m.originalGamma);
-                }
-                if (m.hasDdc && m.offset != 0) {
-                    for (const auto& p : m.physicals) {
-                        if (p.hPhysical) SetMonitorBrightness(p.hPhysical, p.curB);
-                    }
-                }
-            }
+            RestoreHardwareOnShutdown();
             CloseMonitorHandles();
             if (g_trayActive) {
                 Shell_NotifyIconW(NIM_DELETE, &g_nid);
@@ -1967,7 +2205,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         WINDOW_CLASS_NAME,
         L"DimShift",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 500, 360,
+        CW_USEDEFAULT, CW_USEDEFAULT, 370, 320,
         nullptr, nullptr, hInstance, nullptr
     );
 

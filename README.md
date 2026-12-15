@@ -3,17 +3,16 @@
 A lightweight, native C++20/Win32 multi-monitor brightness, deep dimming, and Night Warmth utility for Windows 10 and Windows 11. Zero .NET, Electron, or external runtime dependencies.
 
 ## Features
-https://github.com/user-attachments/assets/e5b10acc-a783-48c8-895f-1c91e0f3d770
 
-- **Multi-Monitor Hardware DDC/CI + Deep Dimming:** Controls hardware monitor brightness via DDC/CI and seamlessly transitions into a 3-stage deep dim (gamma ramp + up to 88% click-through black overlay) so your screen can go far dimmer than hardware 0% at night.
-- **Rec. 709 Luminance-Matched Night Warmth:** Smoothly warms color temperature without crushing perceived brightness.
-- **Fullscreen Game Gamma Watchdog:** Automatically defends your gamma and warmth settings against fullscreen games that try to reset display gamma.
-- **Zero Bloat & Offline:** Single native Win32 binary using standard Windows system DLLs only, with optional Start with Windows and Close-to-Tray support.
+- **Hardware-First DDC/CI + 3-Stage Deep Dimming:** Directly controls your monitor's physical backlight via DDC/CI (with low-level VCP `0x10` fallback and retry handling) from `0%` down to `-50%` with zero overlay filter, then transitions smoothly into GPU gamma LUT dimming (`-50%` to `-75%`) and an ultra-dark click-through overlay (`-75%` to `-100%`) so screens can go far dimmer than hardware `0%` at night.
+- **Clear DDC / SW Indicators:** Each display card shows a live `DDC` or `SW` badge so you can immediately tell whether hardware backlight control is active or if DDC/CI needs to be enabled in your monitor's OSD menu.
+- **Sticky Brightness & Fullscreen Watchdog:** Tracks hardware baselines across restarts, force-commits DDC writes on slider release, and watches foreground window changes plus display gamma so brightness and Night Warmth stick reliably alongside borderless and fullscreen games.
+- **Compact Dark HUD & Night Warmth:** Slim, DPI-aware dark UI with a Night Warmth blue-light slider, Link All toggle, Start with Windows, and Close-to-Tray support.
 
 ## Download & Install
 
 1. Download the latest `DimShift-v1.0.0-win64.zip` from [GitHub Releases](https://github.com/meanialninja-dot/dimshift/releases).
-2. Extract the folder anywhere permanent (for example, `C:\Tools\DimShift`).
+2. Extract the folder anywhere permanent (for example, `D:\Tools\DimShift`).
 3. Run `DimShift.exe` (optional: double-click `Create_Desktop_Shortcut.bat` for a Desktop shortcut).
 
 > **Note on Windows SmartScreen:** DimShift is an independent, unsigned open-source app. On first launch, Windows SmartScreen may show "Windows protected your PC." You can verify the binary against `SHA256SUMS.txt` or inspect the public GitHub Actions MSVC build log, then click **More info -> Run anyway**.
